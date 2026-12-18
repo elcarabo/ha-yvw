@@ -8,6 +8,7 @@ import pytest
 
 from custom_components.yvw.api import account_ids_in
 from custom_components.yvw.auth import (
+    a4j_redirect,
     build_code_form,
     code_destination,
     describe_mfa_channel,
@@ -283,6 +284,27 @@ async def test_the_frontdoor_bounce_is_followed_to_the_code_page(monkeypatch) ->
     assert "MALoginFlowVFPage" in session.gets[-1]
 
 
+@pytest.mark.parametrize("mfa_type", ["SMS", "app"])
+async def test_ajax_redirect_is_followed_before_finishing_login(monkeypatch, mfa_type: str) -> None:
+    """The portal completes both text and authenticator sign-ins via this redirect."""
+    session = HopSession([FRONTDOOR_BOUNCE, META_BOUNCE, CODE_PAGE], cookies=["sid"])
+    session._post_body = (
+        '<meta name="Ajax-Response" content="redirect" />'
+        '<meta name="Location" content="/myaccount/s/" />'
+    )
+    login, _ = await _login_with(
+        monkeypatch, session, result={**DO_LOGIN_OK, "mfaType": mfa_type}
+    )
+
+    async def finish_after_redirect():
+        assert session.gets[-1] == "https://myaccount.yvw.com.au/myaccount/s/"
+        return "sid-value"
+
+    login.async_finish = finish_after_redirect
+
+    assert await login.async_submit_code("123456") == "sid-value"
+
+
 async def test_a_signed_in_session_without_a_flow_needs_no_code(monkeypatch) -> None:
     """A trusted device may skip verification entirely."""
     session = HopSession(["<html>no bounce, no code fields</html>"], cookies=["sid"])
@@ -423,6 +445,19 @@ def test_a_plain_button_is_left_alone() -> None:
 
     assert a4j_parameters("doSomethingElse()") is None
     assert a4j_parameters("") is None
+
+
+def test_an_ajax_redirect_target_is_extracted() -> None:
+    response = (
+        '<meta name="Ajax-Response" content="redirect" />'
+        '<meta name="Location" content="/myaccount/s/?x=1&amp;y=2" />'
+    )
+
+    assert a4j_redirect(response) == "/myaccount/s/?x=1&y=2"
+
+
+def test_a_response_without_ajax_redirect_has_no_target() -> None:
+    assert a4j_redirect('<meta name="Location" content="/myaccount/s/" />') is None
 
 
 def test_the_ajax_parameters_are_posted_instead_of_the_button_label() -> None:

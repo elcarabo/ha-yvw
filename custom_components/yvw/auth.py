@@ -68,6 +68,7 @@ _DIGIT_ORDER = ("first", "second", "third", "fourth", "fifth", "sixth")
 _A4J_SUBMIT_RE = re.compile(r"A4J\.AJAX\.Submit\(\s*'([^']+)'")
 _A4J_PARAMS_RE = re.compile(r"'parameters'\s*:\s*\{([^}]*)\}")
 _A4J_PAIR_RE = re.compile(r"'([^']+)'\s*:\s*'([^']*)'")
+_META_TAG_RE = re.compile(r"<meta\b[^>]*>", re.IGNORECASE)
 _A4J_REQUEST_FIELD = "AJAXREQUEST"
 
 CODE_LENGTH = len(_DIGIT_ORDER)
@@ -86,6 +87,31 @@ def a4j_parameters(onclick: str) -> dict[str, str] | None:
     if params:
         parameters.update(dict(_A4J_PAIR_RE.findall(params.group(1))))
     return parameters
+
+
+def a4j_redirect(response: str) -> str | None:
+    """Return the target from an AJAX4JSF redirect response, if present."""
+    tags = []
+    for tag in _META_TAG_RE.findall(response):
+        attrs = {
+            match.group(1).lower(): match.group(2) or match.group(3) or match.group(4) or ""
+            for match in _ATTR_RE.finditer(tag)
+        }
+        tags.append(attrs)
+
+    has_redirect = any(
+        attrs.get("name", "").casefold() == "ajax-response"
+        and attrs.get("content", "").casefold() == "redirect"
+        for attrs in tags
+    )
+    if not has_redirect:
+        return None
+
+    for attrs in tags:
+        if attrs.get("name", "").casefold() == "location":
+            target = attrs.get("content", "")
+            return unescape(target) if target else None
+    return None
 
 
 def page_message(html: str) -> str | None:
@@ -445,10 +471,16 @@ class YvwLogin:
         except (aiohttp.ClientError, TimeoutError) as err:
             raise cannot_connect(err) from err
 
-        # An AJAX postback answers with a page fragment, which may still carry
-        # the code fields whether or not the code was taken. Whether the session
-        # actually works is the only reliable answer, so ask that instead of
-        # reading the response.
+        # AJAX4JSF signals a successful postback with redirect metadata rather
+        # than an HTTP redirect. Browsers follow it before loading the signed-in
+        # page; do the same so the portal can complete its login flow.
+        redirect = a4j_redirect(returned)
+        if redirect:
+            await self._async_get(urljoin(target, redirect))
+
+        # A page fragment may still carry the code fields whether or not the
+        # code was taken. Whether the session actually works is the only reliable
+        # answer, so ask that instead of reading the response.
         try:
             return await self.async_finish()
         except YvwInvalidCode:
